@@ -1,0 +1,137 @@
+name: pico-validate3-swiftshader-windowed
+
+on:
+  workflow_dispatch:
+
+jobs:
+  emulator-windows-swiftshader:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install pico-cli and create AVD (retry loop)
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 40
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          npm install -g @picoxr/pico-cli 2>&1 | Tee-Object logs/npm-install.log
+          pico-cli --version 2>&1 | Tee-Object logs/pico-version.log
+          pico-cli telemetry disable 2>&1 | Tee-Object logs/telemetry.log
+          for ($i = 1; $i -le 3; $i++) {
+            "--- create attempt $i ---" | Tee-Object -Append logs/emulator-create.log
+            pico-cli emulator create --yes --format json 2>&1 | Tee-Object -Append logs/emulator-create.log
+            "create exit: $LASTEXITCODE" | Tee-Object -Append logs/emulator-create.log
+            $list = pico-cli emulator list 2>&1 | Out-String
+            $list | Tee-Object logs/emulator-list.log
+            if ($list -match 'Pico_Emulator') { break }
+            Start-Sleep -Seconds 5
+          }
+          Get-ChildItem "$env:USERPROFILE\.pico\avd" -ErrorAction SilentlyContinue | Select-Object Name | Tee-Object logs/avd-dir.log
+          $cfg = "$env:USERPROFILE\.pico\avd\Pico_Emulator_6_3.avd\config.ini"
+          if (Test-Path $cfg) { Get-Content $cfg | Tee-Object logs/avd-config.log }
+
+      - name: Direct launch windowed swiftshader_indirect
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          $emuDir = "$env:LOCALAPPDATA\PICO\sdk\6.3\emulator"
+          $emu = "$emuDir\emulator.exe"
+          $adb = "$emuDir\system-images\platform-tools\adb.exe"
+          $sysdir = "$emuDir\system-images\system-images"
+          "emu exists: $(Test-Path $emu) adb exists: $(Test-Path $adb)" | Tee-Object logs/launch-paths.log
+          Get-ChildItem "$emuDir\qemu\windows-x86_64" -ErrorAction SilentlyContinue | Select-Object Name, Length | Tee-Object logs/qemu-dir.log
+          $env:ANDROID_AVD_HOME = "$env:USERPROFILE\.pico\avd"
+          $env:ANDROID_SDK_HOME = "$env:USERPROFILE\.pico"
+          $env:ANDROID_SDK_ROOT = "$emuDir\system-images"
+          Remove-Item Env:ANDROID_HOME -ErrorAction SilentlyContinue
+          & $adb kill-server 2>&1 | Out-Null
+          $args = @('-avd','Pico_Emulator_6_3','-gpu','swiftshader_indirect','-no-audio','-no-boot-anim','-accel','on','-writable-system','-sysdir',$sysdir,'-verbose')
+          $p = Start-Process -FilePath $emu -ArgumentList $args -RedirectStandardOutput logs/emu-swift-out.log -RedirectStandardError logs/emu-swift-err.log -PassThru
+          "emulator pid: $($p.Id)" | Tee-Object logs/launch-swift.log
+          $booted = $false
+          for ($i = 0; $i -lt 72; $i++) {
+            Start-Sleep -Seconds 10
+            if ($p.HasExited) { "emulator exited, code $($p.ExitCode), after $($i*10)s" | Tee-Object -Append logs/launch-swift.log; break }
+            $bc = (& $adb shell getprop sys.boot_completed 2>&1 | Out-String).Trim()
+            if ($i % 3 -eq 0) { "t=$($i*10)s boot_completed: $bc" | Tee-Object -Append logs/launch-swift.log }
+            if ($bc -eq '1') { $booted = $true; break }
+          }
+          "booted: $booted" | Tee-Object -Append logs/launch-swift.log
+          & $adb devices -l 2>&1 | Tee-Object logs/adb-devices.log
+          pico-cli emulator status --format json 2>&1 | Tee-Object logs/status-swift.log
+          if ($booted) {
+            pico-cli capture screenshot -o logs/shot.png 2>&1 | Tee-Object logs/capture-screenshot.log
+            "screenshot exit: $LASTEXITCODE" | Tee-Object -Append logs/capture-screenshot.log
+            pico-cli capture record -t 10 -o logs/rec.mp4 2>&1 | Tee-Object logs/capture-record.log
+            "record exit: $LASTEXITCODE" | Tee-Object -Append logs/capture-record.log
+            & $adb exec-out screencap -p > logs/adb-shot.png
+            "adb screencap exit: $LASTEXITCODE" | Tee-Object logs/adb-capture.log
+          }
+          Get-ChildItem logs | Select-Object Name, Length
+
+      - name: Direct launch windowed angle_indirect_d3d11 (only if swiftshader did not boot)
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          if (Test-Path logs/shot.png) { "swiftshader booted and captured, skip" | Tee-Object logs/launch-angle.log; exit 0 }
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          $emuDir = "$env:LOCALAPPDATA\PICO\sdk\6.3\emulator"
+          $emu = "$emuDir\emulator.exe"
+          $adb = "$emuDir\system-images\platform-tools\adb.exe"
+          $sysdir = "$emuDir\system-images\system-images"
+          $env:ANDROID_AVD_HOME = "$env:USERPROFILE\.pico\avd"
+          $env:ANDROID_SDK_HOME = "$env:USERPROFILE\.pico"
+          $env:ANDROID_SDK_ROOT = "$emuDir\system-images"
+          Remove-Item Env:ANDROID_HOME -ErrorAction SilentlyContinue
+          Get-Process | Where-Object { $_.ProcessName -match 'emulator|qemu' } | Stop-Process -Force -ErrorAction SilentlyContinue
+          & $adb kill-server 2>&1 | Out-Null
+          $args = @('-avd','Pico_Emulator_6_3','-gpu','angle_indirect_d3d11','-no-audio','-no-boot-anim','-accel','on','-writable-system','-sysdir',$sysdir,'-verbose')
+          $p = Start-Process -FilePath $emu -ArgumentList $args -RedirectStandardOutput logs/emu-angle-out.log -RedirectStandardError logs/emu-angle-err.log -PassThru
+          "emulator pid: $($p.Id)" | Tee-Object logs/launch-angle.log
+          $booted = $false
+          for ($i = 0; $i -lt 72; $i++) {
+            Start-Sleep -Seconds 10
+            if ($p.HasExited) { "emulator exited, code $($p.ExitCode), after $($i*10)s" | Tee-Object -Append logs/launch-angle.log; break }
+            $bc = (& $adb shell getprop sys.boot_completed 2>&1 | Out-String).Trim()
+            if ($i % 3 -eq 0) { "t=$($i*10)s boot_completed: $bc" | Tee-Object -Append logs/launch-angle.log }
+            if ($bc -eq '1') { $booted = $true; break }
+          }
+          "booted: $booted" | Tee-Object -Append logs/launch-angle.log
+          & $adb devices -l 2>&1 | Tee-Object logs/adb-devices-angle.log
+          pico-cli emulator status --format json 2>&1 | Tee-Object logs/status-angle.log
+          if ($booted) {
+            pico-cli capture screenshot -o logs/shot.png 2>&1 | Tee-Object logs/capture-screenshot.log
+            "screenshot exit: $LASTEXITCODE" | Tee-Object -Append logs/capture-screenshot.log
+            pico-cli capture record -t 10 -o logs/rec.mp4 2>&1 | Tee-Object logs/capture-record.log
+            "record exit: $LASTEXITCODE" | Tee-Object -Append logs/capture-record.log
+            & $adb exec-out screencap -p > logs/adb-shot.png
+          }
+          Get-ChildItem logs | Select-Object Name, Length
+
+      - name: Collect emulator logs
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Copy-Item "$env:USERPROFILE\.pico\logs\*.log" logs\ -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:TEMP\AndroidEmulator" -Recurse -File -ErrorAction SilentlyContinue | Select-Object FullName, Length | Tee-Object logs/temp-emu-files.log
+
+      - name: Upload logs and captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-emulator-swiftshader-logs
+          path: logs/
+          if-no-files-found: warn
