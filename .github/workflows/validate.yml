@@ -1,0 +1,206 @@
+name: pico-validate
+
+on:
+  workflow_dispatch:
+
+jobs:
+  emulator-windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: System info (hypervisor / WHPX / disk / RAM)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          {
+            systeminfo | Select-String -Pattern 'Hyper-V|Virtualization|OS Name|OS Version|Total Physical Memory'
+            Get-ComputerInfo | Select-Object HyperVisorPresent, HyperVRequirementVirtualizationFirmwareEnabled, HyperVRequirementSecondLevelAddressTranslation, HyperVRequirementDataExecutionPreventionAvailable | Format-List
+            bcdedit /enum | Select-String hypervisor
+            Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform | Select-Object FeatureName, State
+            Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All | Select-Object FeatureName, State
+            Get-PSDrive C | Select-Object Used, Free
+            Get-CimInstance Win32_Processor | Select-Object Name, VirtualizationFirmwareEnabled, SecondLevelAddressTranslationExtensions
+          } 2>&1 | Tee-Object logs/sysinfo.log
+
+      - name: Try enable WHPX (HypervisorPlatform)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          try {
+            Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart | Format-List
+          } catch { "Enable-WindowsOptionalFeature failed: $_" }
+          Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform | Select-Object FeatureName, State
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pico-cli
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          npm install -g @picoxr/pico-cli 2>&1 | Tee-Object logs/npm-install.log
+          pico-cli --version 2>&1 | Tee-Object logs/pico-version.log
+
+      - name: pico-cli setup + doctor
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli telemetry disable 2>&1 | Tee-Object logs/telemetry.log
+          pico-cli setup 2>&1 | Tee-Object logs/setup.log
+          "setup exit: $LASTEXITCODE" | Tee-Object -Append logs/setup.log
+          pico-cli doctor 2>&1 | Tee-Object logs/doctor.log
+          "doctor exit: $LASTEXITCODE" | Tee-Object -Append logs/doctor.log
+
+      - name: emulator doctor
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli emulator doctor --format json 2>&1 | Tee-Object logs/emulator-doctor.log
+          "exit: $LASTEXITCODE" | Tee-Object -Append logs/emulator-doctor.log
+          pico-cli emulator setup 2>&1 | Tee-Object logs/emulator-setup.log
+          "exit: $LASTEXITCODE" | Tee-Object -Append logs/emulator-setup.log
+
+      - name: emulator install
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli emulator install --yes --format json 2>&1 | Tee-Object logs/emulator-install.log
+          "exit: $LASTEXITCODE" | Tee-Object -Append logs/emulator-install.log
+          Get-PSDrive C | Select-Object Used, Free
+
+      - name: emulator create
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli emulator create --yes --format json 2>&1 | Tee-Object logs/emulator-create.log
+          "exit: $LASTEXITCODE" | Tee-Object -Append logs/emulator-create.log
+          pico-cli emulator list 2>&1 | Tee-Object logs/emulator-list.log
+
+      - name: emulator start
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli emulator start --yes --format json 2>&1 | Tee-Object logs/emulator-start.log
+          "exit: $LASTEXITCODE" | Tee-Object -Append logs/emulator-start.log
+
+      - name: emulator status + adb
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli emulator status --format json 2>&1 | Tee-Object logs/emulator-status.log
+          "exit: $LASTEXITCODE" | Tee-Object -Append logs/emulator-status.log
+          $adb = Get-ChildItem -Path $env:LOCALAPPDATA, $env:USERPROFILE -Filter adb.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($adb) { "adb: $($adb.FullName)"; & $adb.FullName devices -l 2>&1 | Tee-Object logs/adb-devices.log }
+          else { "adb.exe not found under LOCALAPPDATA/USERPROFILE" | Tee-Object logs/adb-devices.log }
+          Get-Process | Where-Object { $_.ProcessName -match 'emulator|qemu' } | Select-Object ProcessName, Id, WorkingSet64 | Tee-Object logs/emulator-processes.log
+
+      - name: capture screenshot + record
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli capture screenshot -o logs/shot.png 2>&1 | Tee-Object logs/capture-screenshot.log
+          "screenshot exit: $LASTEXITCODE" | Tee-Object -Append logs/capture-screenshot.log
+          pico-cli capture record -t 10 -o logs/rec.mp4 2>&1 | Tee-Object logs/capture-record.log
+          "record exit: $LASTEXITCODE" | Tee-Object -Append logs/capture-record.log
+          Get-ChildItem logs | Select-Object Name, Length
+
+      - name: emulator logs dump
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $env:PICO_CLI_NO_TELEMETRY = '1'
+          pico-cli emulator log 2>&1 | Tee-Object logs/emulator-log.log
+          pico-cli emulator dump-logs 2>&1 | Tee-Object logs/emulator-dump-logs.log
+          Get-PSDrive C | Select-Object Used, Free
+
+      - name: Upload logs and captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-emulator-logs
+          path: logs/
+          if-no-files-found: warn
+
+  build-apk-ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install pico-cli
+        continue-on-error: true
+        run: |
+          mkdir -p logs
+          npm install -g @picoxr/pico-cli 2>&1 | tee logs/npm-install.log
+          pico-cli --version 2>&1 | tee logs/pico-version.log
+          echo "ANDROID_HOME=$ANDROID_HOME" | tee logs/android-env.log
+          ls "$ANDROID_HOME" 2>&1 | tee -a logs/android-env.log
+          java -version 2>&1 | tee logs/java.log
+
+      - name: pico-cli setup + doctor
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          export PICO_CLI_NO_TELEMETRY=1
+          pico-cli telemetry disable 2>&1 | tee logs/telemetry.log
+          pico-cli setup 2>&1 | tee logs/setup.log; echo "setup exit: ${PIPESTATUS[0]}" | tee -a logs/setup.log
+          pico-cli doctor 2>&1 | tee logs/doctor.log; echo "doctor exit: ${PIPESTATUS[0]}" | tee -a logs/doctor.log
+
+      - name: Create spatial planar template project
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          export PICO_CLI_NO_TELEMETRY=1
+          pico-cli project create --sdk-type spatial --template planar --name showingspace --package com.jiaqiguo.showingspace --dir app 2>&1 | tee logs/project-create.log
+          echo "create exit: ${PIPESTATUS[0]}" | tee -a logs/project-create.log
+          find app -maxdepth 3 2>/dev/null | head -100 | tee logs/project-tree.log
+
+      - name: Gradle assembleDebug
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          cd app 2>/dev/null || { echo "no app dir" | tee ../logs/gradle.log; exit 0; }
+          ls -la | tee ../logs/app-ls.log
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleDebug --stacktrace 2>&1 | tee ../logs/gradle.log
+            echo "gradle exit: ${PIPESTATUS[0]}" | tee -a ../logs/gradle.log
+          else
+            echo "no gradlew in app dir" | tee ../logs/gradle.log
+            find . -maxdepth 4 -name 'gradlew*' -o -maxdepth 4 -name 'build.gradle*' | tee -a ../logs/gradle.log
+          fi
+          find . -name '*.apk' -exec ls -lh {} \; 2>/dev/null | tee ../logs/apk-list.log
+
+      - name: Upload logs and APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-apk-build
+          path: |
+            logs/
+            app/**/*.apk
+          if-no-files-found: warn
